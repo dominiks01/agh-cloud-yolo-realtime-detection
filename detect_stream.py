@@ -10,7 +10,13 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-STREAM_URL = "https://streaming.km-net.pl/hls/Iwkowa/"
+STREAM_URL_IWKOWA = "https://streaming.km-net.pl/hls/Iwkowa/"
+STREAM_URL_ZAKLICZYN = "https://streaming.km-net.pl/hls/zakliczyn_rynek/"
+STREAM_SOURCES = [
+    ("IWKOWA", STREAM_URL_IWKOWA),
+    ("ZAKLICZYN", STREAM_URL_ZAKLICZYN),
+]
+
 SHOW_WINDOW = False
 ENABLE_WEB_PREVIEW = True
 WEB_PREVIEW_HOST = "127.0.0.1"
@@ -23,7 +29,7 @@ PREVIEW_MAX_FPS = 20
 PREVIEW_MAX_WIDTH = 1280
 JPEG_QUALITY = 72
 CAPTURE_WIDTH = 1280
-STREAM_FPS = 25
+STREAM_FPS = 12
 
 REQUEST_HEADERS = {
     "Accept": "*/*",
@@ -45,7 +51,6 @@ _FFMPEG_HEADERS = (
 )
 
 def _probe_dimensions(url: str) -> tuple[int, int]:
-    """Zwraca (width, height) strumienia przez ffprobe."""
     cmd = [
         "ffprobe", "-v", "error",
         "-headers", _FFMPEG_HEADERS,
@@ -213,9 +218,11 @@ class InferenceState:
 
 
 def inference_worker(
+    source_name: str,
     frame_state: FrameState,
     inf_state: InferenceState,
     model,
+    model_lock: threading.Lock,
     device: str,
     use_half: bool,
     target_classes: list[int],
@@ -232,15 +239,19 @@ def inference_worker(
             last_seq = seq
             frame_id += 1
 
-            results = model.predict(
-                source=frame,
-                conf=MODEL_CONF,
-                classes=target_classes,
-                imgsz=MODEL_IMGSZ,
-                device=device,
-                half=use_half,
-                verbose=False,
-            )
+            if PROCESS_EVERY_NTH_FRAME > 1 and (frame_id % PROCESS_EVERY_NTH_FRAME) != 0:
+                continue
+
+            with model_lock:
+                results = model.predict(
+                    source=frame,
+                    conf=MODEL_CONF,
+                    classes=target_classes,
+                    imgsz=MODEL_IMGSZ,
+                    device=device,
+                    half=use_half,
+                    verbose=False,
+                )
             annotated = results[0].plot()
             boxes = results[0].boxes
             count = 0 if boxes is None else len(boxes)
@@ -248,27 +259,27 @@ def inference_worker(
 
             if frame_id % 20 == 0:
                 dt = max(time.perf_counter() - t0, 1e-6)
-                print(f"[YOLO] frame={frame_id} det={count} yolo_fps={frame_id/dt:.1f}")
+                print(f"[YOLO][{source_name}] frame={frame_id} det={count} yolo_fps={frame_id/dt:.1f}")
     except Exception as e:
-        print(f"[ERR] inference_worker: {e}")
+        print(f"[ERR] inference_worker[{source_name}]: {e}")
 
 
-def capture_worker(frame_state: FrameState, source_root_url: str) -> None:
+def capture_worker(source_name: str, frame_state: FrameState, source_root_url: str) -> None:
     """FFmpeg pipe: brak freeze na granicach segmentów HLS."""
     live_url = resolve_live_url(source_root_url)
 
-    print("[INFO] Probing wymiarów...")
+    print(f"[INFO][{source_name}] Probing wymiarów...")
     src_w, src_h = _probe_dimensions(live_url)
     cap_h = max(2, int(src_h * CAPTURE_WIDTH / src_w) & ~1)
     cap_w = CAPTURE_WIDTH
     frame_size = cap_w * cap_h * 3
-    print(f"[INFO] Wymiary pipe: {cap_w}x{cap_h} (oryg {src_w}x{src_h})")
+    print(f"[INFO][{source_name}] Wymiary pipe: {cap_w}x{cap_h} (oryg {src_w}x{src_h})")
 
     while frame_state.running:
         proc = None
         try:
             proc = _start_ffmpeg_pipe(live_url, cap_w, cap_h)
-            print("[INFO] FFmpeg pipe uruchomiony.")
+            print(f"[INFO][{source_name}] FFmpeg pipe uruchomiony.")
             frame_interval = 1.0 / STREAM_FPS
             next_frame_ts = time.perf_counter()
             while frame_state.running:
@@ -289,7 +300,7 @@ def capture_worker(frame_state: FrameState, source_root_url: str) -> None:
                 else:
                     next_frame_ts = time.perf_counter()
         except Exception as e:
-            print(f"[WARN] capture_worker: {e}")
+            print(f"[WARN] capture_worker[{source_name}]: {e}")
         finally:
             if proc is not None:
                 try:
@@ -299,17 +310,51 @@ def capture_worker(frame_state: FrameState, source_root_url: str) -> None:
                     pass
 
         if frame_state.running:
-            print("[WARN] Capture reconnect...")
+            print(f"[WARN][{source_name}] Capture reconnect...")
             time.sleep(0.5)
             live_url = resolve_live_url(source_root_url)
 
 
+def _make_placeholder_frame(label: str, width: int = 1280, height: int = 720) -> np.ndarray:
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    cv2.putText(
+        img,
+        f"Oczekiwanie na stream: {label}",
+        (20, height // 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (200, 200, 200),
+        2,
+        cv2.LINE_AA,
+    )
+    return img
+
+
 def _make_placeholder_jpeg() -> bytes:
-    img = np.zeros((360, 640, 3), dtype=np.uint8)
-    cv2.putText(img, "Oczekiwanie na stream...", (60, 180),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (200, 200, 200), 2, cv2.LINE_AA)
+    img = _make_placeholder_frame("brak klatki")
     _, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
     return buf.tobytes()
+
+
+def compose_two_panel(
+    left_frame,
+    right_frame,
+    left_name: str,
+    right_name: str,
+) -> np.ndarray:
+    left = left_frame if left_frame is not None else _make_placeholder_frame(left_name)
+    right = right_frame if right_frame is not None else _make_placeholder_frame(right_name)
+
+    h = min(left.shape[0], right.shape[0])
+    if left.shape[0] != h:
+        left = cv2.resize(left, (int(left.shape[1] * h / left.shape[0]), h), interpolation=cv2.INTER_AREA)
+    if right.shape[0] != h:
+        right = cv2.resize(right, (int(right.shape[1] * h / right.shape[0]), h), interpolation=cv2.INTER_AREA)
+
+    panel = np.hstack([left, right])
+    cv2.putText(panel, left_name, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+    cv2.putText(panel, right_name, (left.shape[1] + 12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+    return panel
 
 
 def start_preview_server(state: PreviewState, host: str, port: int) -> server.ThreadingHTTPServer:
@@ -399,45 +444,63 @@ def main() -> int:
 
     target_classes = [0, 2, 3, 5, 7]  # person, car, motorcycle, bus, truck
 
-    frame_state = FrameState()
-    cap_thread = threading.Thread(
-        target=capture_worker,
-        args=(frame_state, STREAM_URL),
-        daemon=True,
-        name="capture",
-    )
-    cap_thread.start()
+    model_lock = threading.Lock()
+    pipelines = []
+    for source_name, source_url in STREAM_SOURCES:
+        frame_state = FrameState()
+        inf_state = InferenceState()
 
-    inf_state = InferenceState()
-    inf_thread = threading.Thread(
-        target=inference_worker,
-        args=(frame_state, inf_state, model, device, use_half, target_classes),
-        daemon=True,
-    )
-    inf_thread.start()
+        cap_thread = threading.Thread(
+            target=capture_worker,
+            args=(source_name, frame_state, source_url),
+            daemon=True,
+            name=f"capture-{source_name.lower()}",
+        )
+        cap_thread.start()
+
+        inf_thread = threading.Thread(
+            target=inference_worker,
+            args=(source_name, frame_state, inf_state, model, model_lock, device, use_half, target_classes),
+            daemon=True,
+            name=f"infer-{source_name.lower()}",
+        )
+        inf_thread.start()
+
+        pipelines.append({
+            "name": source_name,
+            "frame_state": frame_state,
+            "inf_state": inf_state,
+            "cap_thread": cap_thread,
+            "inf_thread": inf_thread,
+        })
 
     interval = 1.0 / PREVIEW_MAX_FPS
     try:
         while True:
-            annotated, count = inf_state.read()
+            left_annotated, _ = pipelines[0]["inf_state"].read()
+            right_annotated, _ = pipelines[1]["inf_state"].read()
+            combined = compose_two_panel(
+                left_annotated,
+                right_annotated,
+                pipelines[0]["name"],
+                pipelines[1]["name"],
+            )
 
-            if annotated is not None:
-                if ENABLE_WEB_PREVIEW:
-                    preview_state.update(annotated)
-                if can_show:
-                    cv2.imshow("YOLOv8n: person/car", annotated)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
-            else:
-                if can_show and cv2.waitKey(1) & 0xFF == ord("q"):
+            if ENABLE_WEB_PREVIEW:
+                preview_state.update(combined)
+            if can_show:
+                cv2.imshow("YOLOv8: dual preview", combined)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
             time.sleep(interval)
     finally:
-        inf_state.running = False
-        frame_state.running = False
-        cap_thread.join(timeout=1.0)
-        inf_thread.join(timeout=1.0)
+        for pipe in pipelines:
+            pipe["inf_state"].running = False
+            pipe["frame_state"].running = False
+        for pipe in pipelines:
+            pipe["cap_thread"].join(timeout=1.0)
+            pipe["inf_thread"].join(timeout=1.0)
         preview_state.running = False
         if preview_server is not None:
             preview_server.shutdown()
